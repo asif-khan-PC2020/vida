@@ -13,7 +13,10 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import java.util.Calendar
 import kotlin.math.floor
 
 /** Main-thread handle that lets the ride notification disconnect the scooter. */
@@ -38,9 +41,17 @@ class RideService : Service() {
     /** The link was READY at least once since the service started: a later drop is a reconnect. */
     private var wasReady = false
     private val chargeWatch = ChargeWatch()
+    private val notChargingWatch = NotChargingWatch()
+    private val handler = Handler(Looper.getMainLooper())
     /** A "Charging stopped" alert is up: removed when charging resumes (it would no longer be true). */
     private var stoppedPosted = false
     private val onLive: () -> Unit = { updateNotification(); watchCharge() }
+    private val notChargingTick = object : Runnable {
+        override fun run() {
+            watchNotCharging()
+            handler.postDelayed(this, NOT_CHARGING_CHECK_MS)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -54,6 +65,11 @@ class RideService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_NOT_CHARGING_RING) {
+            Alerts.stopNotChargingRing(this)
+            if (tracker == null) stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
             RideRuntime.stopConnection?.invoke(); stopSelf(); return START_NOT_STICKY
         }
@@ -61,6 +77,8 @@ class RideService : Service() {
         if (tracker == null) {
             RideLive.addListener(onLive)
             tracker = RideTracker(this).also { it.start() }
+            handler.removeCallbacks(notChargingTick)
+            handler.post(notChargingTick)
         }
         return START_NOT_STICKY
     }
@@ -68,6 +86,8 @@ class RideService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) { RideRuntime.stopConnection?.invoke(); stopSelf() }
 
     override fun onDestroy() {
+        handler.removeCallbacks(notChargingTick)
+        Alerts.stopNotChargingRing(this)
         RideLive.removeListener(onLive)
         tracker?.stop()
         tracker = null
@@ -117,6 +137,35 @@ class RideService : Service() {
             }
             null -> {}
         }
+        watchNotCharging()
+    }
+
+    private fun watchNotCharging() {
+        if (!Alerts.enabled(this, AlertKind.NOT_CHARGING)) {
+            notChargingWatch.reset()
+            return
+        }
+        val state = RideLive.state
+        val now = System.currentTimeMillis()
+        val cal = Calendar.getInstance().apply { timeInMillis = now }
+        val minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val inWindow = NightWindow.contains(
+            minuteOfDay,
+            Alerts.notChargingStartMinutes(this),
+            Alerts.notChargingEndMinutes(this)
+        )
+        if (state.charging != null || !inWindow || state.riding || (state.socPercent != null && state.socPercent > NotChargingWatch.MAX_SOC_PERCENT)) {
+            if (Alerts.isRingingNotCharging) Alerts.stopNotChargingRing(this)
+        }
+        val percent = notChargingWatch.update(
+            nowMs = now,
+            inWindow = inWindow,
+            session = state.charging,
+            socPercent = state.socPercent,
+            linkReady = state.link == LinkPhase.READY,
+            riding = state.riding
+        )
+        if (percent != null) Alerts.notCharging(this, percent)
     }
 
     /** What the notification shows: a one-line state ([title]), detail ([text]) and a state glyph ([icon], drawable name). */
@@ -200,7 +249,9 @@ class RideService : Service() {
     companion object {
         /** Kept as the literal "STOP" that existing callers send. */
         const val ACTION_STOP = "STOP"
+        const val ACTION_STOP_NOT_CHARGING_RING = "STOP_NOT_CHARGING_RING"
         private const val ACTION_REFRESH = "REFRESH"
+        private const val NOT_CHARGING_CHECK_MS = 15_000L
         private const val ID = 7001
         private const val CHANNEL = "vida_ride"
 

@@ -273,7 +273,12 @@ class MainActivity : Activity(), Host {
         }
     }
     /** Alerts while Ruta is in front: a snackbar (also how they arrive with notifications off). */
-    private val alertSink: (String) -> Unit = { text -> if (visible && !Demo.active) showSnackbar(text) }
+    private val alertSink: (String) -> Unit = { text ->
+        if (visible && !Demo.active) {
+            if (Alerts.isRingingNotCharging) showSnackbar(text, "Stop") { Alerts.stopNotChargingRing(this) }
+            else showSnackbar(text)
+        }
+    }
 
     /**
      * A tab change the app made (not the navigation bar): [closesSubPage] = it opened a sub-page
@@ -378,6 +383,10 @@ class MainActivity : Activity(), Host {
         // Location may have been allowed in App info, or the service started while it was missing: the
         // location foreground type can only be added while Ruta is visible.
         if (hasLocation()) RideService.refresh(this)
+        if (intent?.action == Alerts.ACTION_OPEN_FROM_NOT_CHARGING) {
+            Alerts.stopNotChargingRing(this)
+            intent?.action = Intent.ACTION_MAIN
+        }
         refreshScooters()
         if (autoConnectPending) { autoConnectPending = false; autoConnect("Ruta opened") }
         render()
@@ -450,6 +459,10 @@ class MainActivity : Activity(), Host {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.action == Alerts.ACTION_OPEN_FROM_NOT_CHARGING) {
+            Alerts.stopNotChargingRing(this)
+            intent.action = Intent.ACTION_MAIN
+        }
         gateTestExtras(intent)
         handleDemoIntent(intent)
         handleSimIntent(intent, fresh = false)

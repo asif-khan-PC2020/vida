@@ -1,5 +1,6 @@
 package dev.codesurgen.ruta
 
+import android.app.TimePickerDialog
 import android.content.Intent
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -9,6 +10,7 @@ import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextWatcher
+import android.text.format.DateFormat
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -110,6 +112,13 @@ class MoreScreen(private val host: Host) : Screen {
         "Once per charge, when the scooter reaches the charge below. Needs the scooter connected while it charges")
     private val stoppedAlert = alertSwitch(AlertKind.CHARGE_STOPPED, "Charging stopped", null, "ev_station",
         "When the charge stops rising for ${ChargeDetector.STALL_MS / 60_000} min below the charge you chose. Needs the scooter connected while it charges")
+    private val notChargingAlert = alertSwitch(AlertKind.NOT_CHARGING, "Not charging alert", null, "notifications",
+        "Rings your ringtone during your chosen hours if the scooter isn't charging and battery is 90 % or lower. Needs the scooter connected")
+    private val notChargingTimes = ButtonGroup(
+        ctx,
+        listOf(GroupItem("Start", "schedule", "Start time"), GroupItem("End", "schedule", "End time")),
+        selectable = false
+    ) { index -> pickNotChargingTime(isStart = index == 0) }
     private val parkingSwitch = alertSwitch(AlertKind.PARKING, "Remember where I park", null, "pin_drop",
         "Saves where you leave the scooter; Home shows it while you're away. Off forgets it")
     private val messageSwitch = alertSwitch(AlertKind.MESSAGE_SENDER, "Show who messaged", "On the scooter display", "chat",
@@ -165,6 +174,7 @@ class MoreScreen(private val host: Host) : Screen {
         alerts.addView(rangeAlert)
         alerts.addView(ChargeAlertBlock())
         alerts.addView(stoppedAlert)
+        alerts.addView(NotChargingAlertBlock())
         alerts.addView(parkingSwitch)
         alerts.addView(messageSwitch)
         page.add(alerts, 0)
@@ -484,6 +494,23 @@ class MoreScreen(private val host: Host) : Screen {
         renderAlerts(force = true)
     }
 
+    private fun pickNotChargingTime(isStart: Boolean) {
+        val current = if (isStart) Alerts.notChargingStartMinutes(ctx) else Alerts.notChargingEndMinutes(ctx)
+        TimePickerDialog(
+            ctx,
+            { _, hour, minute ->
+                val minutes = hour * 60 + minute
+                if (isStart) Alerts.setNotChargingStartMinutes(ctx, minutes)
+                else Alerts.setNotChargingEndMinutes(ctx, minutes)
+                main.haptic(HapticFeedbackConstants.CLOCK_TICK)
+                renderAlerts(force = true)
+            },
+            current / 60,
+            current % 60,
+            DateFormat.is24HourFormat(ctx)
+        ).show()
+    }
+
     /** The permission dialog when Android can still ask; otherwise the settings page that turns alerts on. */
     private fun allowAlerts() {
         accessRow.haptic(HapticFeedbackConstants.CONFIRM)
@@ -506,24 +533,36 @@ class MoreScreen(private val host: Host) : Screen {
         val range = Alerts.enabled(ctx, AlertKind.RANGE)
         val charge = Alerts.enabled(ctx, AlertKind.CHARGE_TARGET)
         val stopped = Alerts.enabled(ctx, AlertKind.CHARGE_STOPPED)
+        val notCharging = Alerts.enabled(ctx, AlertKind.NOT_CHARGING)
+        val notChargingStart = Alerts.notChargingStartMinutes(ctx)
+        val notChargingEnd = Alerts.notChargingEndMinutes(ctx)
         val parking = Alerts.enabled(ctx, AlertKind.PARKING)
         val messages = Alerts.enabled(ctx, AlertKind.MESSAGE_SENDER)
         val target = Alerts.chargeTarget(ctx)
         val demo = host.demoActive
-        val key = listOf(range, charge, stopped, parking, messages, target, alertAccess, notificationsBlocked, demo)
+        val key = listOf(range, charge, stopped, notCharging, notChargingStart, notChargingEnd, parking, messages, target, alertAccess, notificationsBlocked, demo)
         if (key == alertsKey) return
         alertsKey = key
         rangeAlert.checked = range
         chargeAlert.checked = charge
         stoppedAlert.checked = stopped
+        notChargingAlert.checked = notCharging
         parkingSwitch.checked = parking
         messageSwitch.checked = messages
         targetGroup.select(Alerts.TARGETS.indexOf(target).coerceAtLeast(0))
         // The target matters to both charge switches ("Notify at", "Before 80 %").
         Alerts.TARGETS.indices.forEach { targetGroup.setSegmentEnabled(it, charge || stopped) }
         stoppedAlert.setSupporting(if (target >= 100) "Before full" else "Before $target %")
+        val startText = Fmt.clock(ctx, notChargingStart / 60, notChargingStart % 60)
+        val endText = Fmt.clock(ctx, notChargingEnd / 60, notChargingEnd % 60)
+        notChargingAlert.setSupporting(
+            if (notCharging) "Ring if ≤ 90 % · $startText – $endText"
+            else "Ring at night if not charging ≤ 90 %"
+        )
+        notChargingTimes.setItem(0, "Start · $startText", "schedule", "Start time $startText")
+        notChargingTimes.setItem(1, "End · $endText", "schedule", "End time $endText")
         // Demo mode posts no alerts and simulates a set-up app (no "Allow" rows, as in Permissions).
-        accessRow.visible(!demo && (range || charge || stopped) && alertAccess != AlertAccess.ON)
+        accessRow.visible(!demo && (range || charge || stopped || notCharging) && alertAccess != AlertAccess.ON)
         accessButton.text = if (alertAccess == AlertAccess.ASK && !notificationsBlocked) "Allow" else "Settings"
     }
 
@@ -1179,6 +1218,32 @@ class MoreScreen(private val host: Host) : Screen {
             shape.color = color
             shape.setRadii(topRadius, topRadius, bottomRadius, bottomRadius)
             chargeAlert.setGroupShape(color, topRadius, 0f)
+        }
+    }
+
+    /**
+     * "Not charging alert" toggle and its Start / End timing buttons in one grouped row.
+     */
+    private inner class NotChargingAlertBlock : LinearLayout(ctx), GroupedRow {
+        private val shape = RoundedShapeDrawable()
+
+        init {
+            orientation = VERTICAL
+            background = shape
+            notChargingAlert.setPaddingRelative(ctx.dp(Spacing.L), ctx.dp(Spacing.M), ctx.dp(Spacing.L), ctx.dp(Spacing.XS))
+            notChargingAlert.minimumHeight = ctx.dp(56)
+            addView(notChargingAlert, LayoutParams(MATCH, WRAP))
+            val line = ctx.row().apply {
+                setPaddingRelative(ctx.dp(72), 0, ctx.dp(Spacing.L), ctx.dp(Spacing.S))
+                addView(notChargingTimes, ctx.weighted())
+            }
+            addView(line, LayoutParams(MATCH, WRAP))
+        }
+
+        override fun setGroupShape(color: Int, topRadius: Float, bottomRadius: Float) {
+            shape.color = color
+            shape.setRadii(topRadius, topRadius, bottomRadius, bottomRadius)
+            notChargingAlert.setGroupShape(color, topRadius, 0f)
         }
     }
 

@@ -223,6 +223,114 @@ class ChargeWatch {
     }
 }
 
+/**
+ * Time-of-day window in minutes since midnight ([0, 1440)). Supports overnight spans where
+ * [startMinute] > [endMinute] (e.g. 22:00 → 06:00). Equal start and end covers the whole day.
+ */
+object NightWindow {
+    const val MINUTES_PER_DAY = 1440
+    const val DEFAULT_START_MINUTE = 22 * 60
+    const val DEFAULT_END_MINUTE = 6 * 60
+
+    fun clampMinute(minute: Int): Int = ((minute % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY
+
+    fun contains(minuteOfDay: Int, startMinute: Int, endMinute: Int): Boolean {
+        val now = clampMinute(minuteOfDay)
+        val start = clampMinute(startMinute)
+        val end = clampMinute(endMinute)
+        return when {
+            start == end -> true
+            start < end -> now in start until end
+            else -> now >= start || now < end
+        }
+    }
+}
+
+/**
+ * Watches whether the scooter is not charging during the configured night window while battery
+ * is at or below [MAX_SOC_PERCENT] (90 %). Pure Kotlin so host tests can verify every transition.
+ *  - Charging stops (`session` goes non-null → null) while connected, not riding, in window and
+ *    `socPercent <= 90`: fires immediately with the rounded-down battery percent.
+ *  - Connected & not riding in window with `session == null` and `socPercent <= 90` for
+ *    [IDLE_GRACE_MS] without SOC rising by [ChargeDetector.MIN_RISE]: fires once for that episode.
+ *  - Resets when charging resumes, battery exceeds 90 %, the window ends, riding starts, or the
+ *    link drops.
+ */
+class NotChargingWatch {
+    private var wasCharging = false
+    private var idleSince: Long? = null
+    private var idleBaseSoc: Double? = null
+    private var alertedThisEpisode = false
+
+    fun reset() {
+        wasCharging = false
+        idleSince = null
+        idleBaseSoc = null
+        alertedThisEpisode = false
+    }
+
+    fun update(
+        nowMs: Long,
+        inWindow: Boolean,
+        session: ChargeSession?,
+        socPercent: Double?,
+        linkReady: Boolean,
+        riding: Boolean
+    ): Int? {
+        if (!linkReady || riding || !inWindow || socPercent == null || !socPercent.isFinite()) {
+            reset()
+            return null
+        }
+        if (socPercent > MAX_SOC_PERCENT) {
+            wasCharging = session != null
+            idleSince = null
+            idleBaseSoc = null
+            alertedThisEpisode = false
+            return null
+        }
+        if (session != null) {
+            wasCharging = true
+            idleSince = null
+            idleBaseSoc = null
+            alertedThisEpisode = false
+            return null
+        }
+        if (wasCharging) {
+            wasCharging = false
+            idleSince = null
+            idleBaseSoc = null
+            if (!alertedThisEpisode) {
+                alertedThisEpisode = true
+                return floorPercent(socPercent)
+            }
+            return null
+        }
+        if (alertedThisEpisode) return null
+        val start = idleSince
+        val base = idleBaseSoc
+        if (start == null || base == null || socPercent - base >= ChargeDetector.MIN_RISE) {
+            idleSince = nowMs
+            idleBaseSoc = socPercent
+            return null
+        }
+        if (socPercent < base) idleBaseSoc = socPercent
+        if (nowMs - start >= IDLE_GRACE_MS) {
+            alertedThisEpisode = true
+            idleSince = null
+            idleBaseSoc = null
+            return floorPercent(socPercent)
+        }
+        return null
+    }
+
+    private fun floorPercent(value: Double): Int = floor(value).toInt().coerceIn(0, 100)
+
+    companion object {
+        const val MAX_SOC_PERCENT = 90.0
+        const val IDLE_GRACE_MS = ChargeDetector.STALL_MS
+    }
+}
+
 /** One alert's words: the notification's [title] and [text] (none when null), and [line], its one-line in-app (snackbar) form. */
 data class AlertMessage(val title: String, val text: String?, val line: String)
 
@@ -243,6 +351,13 @@ object AlertText {
     fun chargeStopped(percent: Int, stallMinutes: Long = ChargeDetector.STALL_MS / 60_000): AlertMessage {
         val title = "Charging stopped at ${percent.coerceIn(0, 100)} %"
         return AlertMessage(title, "No rise for $stallMinutes min while connected", title)
+    }
+
+    /** "Scooter not charging at 63 %", "Battery at 63 % — check the charger connection". */
+    fun notCharging(percent: Int): AlertMessage {
+        val p = percent.coerceIn(0, 100)
+        val title = "Scooter not charging at $p %"
+        return AlertMessage(title, "Battery at $p % — check the charger connection", title)
     }
 
     /**
