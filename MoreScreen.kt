@@ -113,7 +113,7 @@ class MoreScreen(private val host: Host) : Screen {
     private val stoppedAlert = alertSwitch(AlertKind.CHARGE_STOPPED, "Charging stopped", null, "ev_station",
         "When the charge stops rising for ${ChargeDetector.STALL_MS / 60_000} min below the charge you chose. Needs the scooter connected while it charges")
     private val notChargingAlert = alertSwitch(AlertKind.NOT_CHARGING, "Not charging alert", null, "notifications",
-        "Rings your ringtone during your chosen hours if the scooter isn't charging and battery is 90 % or lower. Needs the scooter connected")
+        "Rings your ringtone as soon as your chosen window starts if the scooter isn't charging and battery is below 90 %. Needs the scooter connected")
     private val notChargingTimes = ButtonGroup(
         ctx,
         listOf(GroupItem("Start", "schedule", "Start time"), GroupItem("End", "schedule", "End time")),
@@ -536,11 +536,12 @@ class MoreScreen(private val host: Host) : Screen {
         val notCharging = Alerts.enabled(ctx, AlertKind.NOT_CHARGING)
         val notChargingStart = Alerts.notChargingStartMinutes(ctx)
         val notChargingEnd = Alerts.notChargingEndMinutes(ctx)
+        val ignoreUntil = Alerts.notChargingIgnoreUntil(ctx).takeIf { it > System.currentTimeMillis() } ?: 0L
         val parking = Alerts.enabled(ctx, AlertKind.PARKING)
         val messages = Alerts.enabled(ctx, AlertKind.MESSAGE_SENDER)
         val target = Alerts.chargeTarget(ctx)
         val demo = host.demoActive
-        val key = listOf(range, charge, stopped, notCharging, notChargingStart, notChargingEnd, parking, messages, target, alertAccess, notificationsBlocked, demo)
+        val key = listOf(range, charge, stopped, notCharging, notChargingStart, notChargingEnd, ignoreUntil, parking, messages, target, alertAccess, notificationsBlocked, demo)
         if (key == alertsKey) return
         alertsKey = key
         rangeAlert.checked = range
@@ -556,8 +557,11 @@ class MoreScreen(private val host: Host) : Screen {
         val startText = Fmt.clock(ctx, notChargingStart / 60, notChargingStart % 60)
         val endText = Fmt.clock(ctx, notChargingEnd / 60, notChargingEnd % 60)
         notChargingAlert.setSupporting(
-            if (notCharging) "Ring if ≤ 90 % · $startText – $endText"
-            else "Ring at night if not charging ≤ 90 %"
+            when {
+                notCharging && ignoreUntil > 0L -> "Ignored until ${Fmt.clock(ctx, ignoreUntil)} · $startText – $endText"
+                notCharging -> "Ring if < 90 % · $startText – $endText"
+                else -> "Ring at night if not charging below 90 %"
+            }
         )
         notChargingTimes.setItem(0, "Start · $startText", "schedule", "Start time $startText")
         notChargingTimes.setItem(1, "End · $endText", "schedule", "End time $endText")

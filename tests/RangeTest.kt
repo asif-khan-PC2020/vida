@@ -255,74 +255,63 @@ private fun nightWindow() {
     // Equal start and end covers the whole day.
     check(NightWindow.contains(0, 22 * 60, 22 * 60))
     check(NightWindow.contains(12 * 60, 22 * 60, 22 * 60))
+
+    // Ignore for today expires at the end of the active window (or midnight for 24h).
+    val base = 1_700_000_000_000L
+    check(NightWindow.ignoreTodayUntilMs(base, 22 * 60 + 5, 30, start, end) == base + ((115 + 360) * 60L - 30) * 1_000L)
+    check(NightWindow.ignoreTodayUntilMs(base, 1 * 60 + 30, 15, start, end) == base + (270 * 60L - 15) * 1_000L)
+    check(NightWindow.ignoreTodayUntilMs(base, 14 * 60 + 10, 0, 9 * 60, 17 * 60) == base + 170 * 60_000L)
+    check(NightWindow.ignoreTodayUntilMs(base, 22 * 60 + 5, 0, 0, 0) == base + 115 * 60_000L)
+    check(NightWindow.ignoreTodayUntilMs(base, 12 * 60, 0, start, end) == 0L)
 }
 
 private fun notChargingWatch() {
     fun session(startMin: Long, endMin: Long, socStart: Double, socEnd: Double) =
         ChargeSession(startMin * 60_000L, endMin * 60_000L, socStart, socEnd)
 
-    val grace = NotChargingWatch.IDLE_GRACE_MS
-
-    // Charging stops inside the window while battery <= 90 % -> fires immediately.
+    // Fires immediately as soon as the window starts while not charging and battery < 90 %.
     run {
         val w = NotChargingWatch()
-        check(w.update(0L, true, session(0, 10, 40.0, 55.8), 55.8, true, false) == null)
-        check(w.update(10_000L, true, null, 55.8, true, false) == 55)
+        check(w.update(0L, false, null, 55.8, true, false) == null)
+        check(w.update(1_000L, true, null, 55.8, true, false) == 55)
         // Does not repeat for the same episode.
-        check(w.update(20_000L + grace, true, null, 55.8, true, false) == null)
-        // Resuming charging and stopping again re-arms the alert.
-        check(w.update(30_000L + grace, true, session(20, 30, 55.8, 62.3), 62.3, true, false) == null)
-        check(w.update(40_000L + grace, true, null, 62.3, true, false) == 62)
+        check(w.update(10_000L, true, null, 55.8, true, false) == null)
+        // Resuming charging and stopping again re-arms and fires immediately.
+        check(w.update(20_000L, true, session(1, 5, 55.8, 62.3), 62.3, true, false) == null)
+        check(w.update(30_000L, true, null, 62.3, true, false) == 62)
     }
 
-    // Battery above 90 % never triggers (90.0 triggers, 90.1 does not).
+    // Battery >= 90 % never triggers (89.9 triggers, 90.0 does not).
     run {
         val w = NotChargingWatch()
-        check(w.update(0L, true, session(0, 10, 70.0, 90.1), 90.1, true, false) == null)
-        check(w.update(10_000L, true, null, 90.1, true, false) == null)
-        check(w.update(10_000L + grace, true, null, 90.1, true, false) == null)
+        check(w.update(0L, true, null, 90.0, true, false) == null)
+        check(w.update(10_000L, true, session(0, 10, 70.0, 90.0), 90.0, true, false) == null)
+        check(w.update(20_000L, true, null, 90.0, true, false) == null)
 
-        val w90 = NotChargingWatch()
-        check(w90.update(0L, true, session(0, 10, 70.0, 90.0), 90.0, true, false) == null)
-        check(w90.update(10_000L, true, null, 90.0, true, false) == 90)
+        val w89 = NotChargingWatch()
+        check(w89.update(0L, true, null, 89.9, true, false) == 89)
     }
 
-    // Connected & not charging for IDLE_GRACE_MS inside window -> fires once.
+    // Snoozing ("Ignore for 1 hour") suppresses until ignoreUntilMs, then rings again immediately.
     run {
         val w = NotChargingWatch()
-        check(w.update(0L, true, null, 50.0, true, false) == null)
-        check(w.update(grace - 1, true, null, 50.0, true, false) == null)
-        check(w.update(grace, true, null, 50.0, true, false) == 50)
-        check(w.update(grace * 3, true, null, 50.0, true, false) == null)
-    }
-
-    // Slow SOC rise (>= 1 %) while waiting resets the idle grace timer.
-    run {
-        val w = NotChargingWatch()
-        check(w.update(0L, true, null, 50.0, true, false) == null)
-        check(w.update(grace - 1_000L, true, null, 51.0, true, false) == null)
-        check(w.update(grace + 1_000L, true, null, 51.0, true, false) == null)
-        check(w.update(2 * grace - 1_000L, true, null, 51.0, true, false) == 51)
+        check(w.update(1_000L, true, null, 50.0, true, false, ignoreUntilMs = 0L) == 50)
+        val oneHourLater = 1_000L + 3_600_000L
+        check(w.update(2_000L, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == null)
+        check(w.update(oneHourLater - 1, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == null)
+        check(w.update(oneHourLater, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == 50)
     }
 
     // Outside window, link down, riding, or missing SOC -> resets and never fires.
     run {
         val w = NotChargingWatch()
-        check(w.update(0L, false, null, 40.0, true, false) == null)
-        check(w.update(grace * 2, false, null, 40.0, true, false) == null)
-        check(w.update(grace * 2 + 1_000L, true, null, 40.0, true, false) == null)
-        check(w.update(grace * 3 + 1_000L, true, null, 40.0, true, false) == 40)
-        // Leaving window and coming back next night re-arms.
-        check(w.update(grace * 4, false, null, 40.0, true, false) == null)
-        check(w.update(grace * 4 + 1_000L, true, null, 40.0, true, false) == null)
-        check(w.update(grace * 5 + 1_000L, true, null, 40.0, true, false) == 40)
-    }
-    run {
-        val w = NotChargingWatch()
-        check(w.update(0L, true, session(0, 5, 40.0, 50.0), 50.0, true, false) == null)
-        check(w.update(10_000L, true, null, 50.0, false, false) == null)
-        check(w.update(10_000L, true, null, 50.0, true, true) == null)
-        check(w.update(10_000L, true, null, null, true, false) == null)
+        check(w.update(0L, true, null, 40.0, true, false) == 40)
+        check(w.update(10_000L, false, null, 40.0, true, false) == null)
+        check(w.update(20_000L, true, null, 40.0, true, false) == 40)
+        check(w.update(30_000L, true, null, 40.0, false, false) == null)
+        check(w.update(40_000L, true, null, 40.0, true, true) == null)
+        check(w.update(50_000L, true, null, null, true, false) == null)
+        check(w.update(60_000L, true, null, 40.0, true, false) == 40)
     }
 }
 
@@ -335,7 +324,7 @@ private fun alertText() {
     check(AlertText.chargeReached(90, null, estimated = true) == AlertMessage("Charged to 90 %", null, "Charged to 90 %"))
     check(AlertText.chargeReached(90, Double.NaN, estimated = true).text == null)
     check(AlertText.chargeStopped(63) == AlertMessage("Charging stopped at 63 %", "No rise for 10 min while connected", "Charging stopped at 63 %"))
-    check(AlertText.notCharging(63) == AlertMessage("Scooter not charging at 63 %", "Battery at 63 % — check the charger connection", "Scooter not charging at 63 %"))
+    check(AlertText.notCharging(63) == AlertMessage("Scooter not charging at 63 %", "Battery below 90 % (63 %) — check the charger connection", "Scooter not charging at 63 %"))
     // Range: the verdict's whole km as given (the Navigate chip shows the same number); route
     // distance with one decimal below 10 km; range in whole km.
     check(AlertText.range(true, 5, 22.4, 18.0, estimated = true) ==

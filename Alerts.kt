@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import java.util.Calendar
 
 /*
  * Rider alerts (2.2 F-RANGE, F-CHARGE, F-PARK switches). Notifications go to their own channel
@@ -54,6 +55,7 @@ object Alerts {
     private const val KEY_TARGET = "alert_charge_target"
     private const val KEY_NOT_CHARGING_START = "alert_not_charging_start_min"
     private const val KEY_NOT_CHARGING_END = "alert_not_charging_end_min"
+    private const val KEY_NOT_CHARGING_IGNORE_UNTIL = "alert_not_charging_ignore_until"
     /** MainActivity's "blocked_<group>" flag for the notification permission (set when Android stops asking). */
     private const val KEY_BLOCKED = "blocked_notifications"
     /** One notification per kind: a newer one of the same kind replaces it. */
@@ -62,6 +64,7 @@ object Alerts {
     private const val ID_STOPPED = 7103
     private const val ID_NOT_CHARGING = 7104
     private const val RING_DURATION_MS = 60_000L
+    const val ONE_HOUR_MS = 3_600_000L
 
     /**
      * In-app echo of every alert (one short line). MainActivity sets it and shows a snackbar while
@@ -84,7 +87,10 @@ object Alerts {
 
     fun setEnabled(context: Context, kind: AlertKind, on: Boolean) {
         prefs(context).edit().putBoolean(key(kind), on).apply()
-        if (kind == AlertKind.NOT_CHARGING && !on) stopNotChargingRing(context)
+        if (kind == AlertKind.NOT_CHARGING) {
+            clearNotChargingIgnore(context)
+            if (!on) stopNotChargingRing(context)
+        }
         DiagLog.append("Alerts: ${label(kind)} ${if (on) "on" else "off"}")
     }
 
@@ -95,6 +101,7 @@ object Alerts {
     fun setNotChargingStartMinutes(context: Context, minutes: Int) {
         val clamped = NightWindow.clampMinute(minutes)
         prefs(context).edit().putInt(KEY_NOT_CHARGING_START, clamped).apply()
+        clearNotChargingIgnore(context)
         DiagLog.append("Alerts: not charging start ${clamped / 60}:${"%02d".format(clamped % 60)}")
     }
 
@@ -105,7 +112,37 @@ object Alerts {
     fun setNotChargingEndMinutes(context: Context, minutes: Int) {
         val clamped = NightWindow.clampMinute(minutes)
         prefs(context).edit().putInt(KEY_NOT_CHARGING_END, clamped).apply()
+        clearNotChargingIgnore(context)
         DiagLog.append("Alerts: not charging end ${clamped / 60}:${"%02d".format(clamped % 60)}")
+    }
+
+    /** Epoch ms until which "Not charging alert" is ignored (0 = active). */
+    fun notChargingIgnoreUntil(context: Context): Long =
+        prefs(context).getLong(KEY_NOT_CHARGING_IGNORE_UNTIL, 0L)
+
+    fun clearNotChargingIgnore(context: Context) {
+        prefs(context).edit().remove(KEY_NOT_CHARGING_IGNORE_UNTIL).apply()
+    }
+
+    /** Stops ringing, dismisses the notification, and ignores "Not charging alert" for 1 hour. */
+    fun ignoreNotChargingForOneHour(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        stopNotChargingRing(context)
+        prefs(context).edit().putLong(KEY_NOT_CHARGING_IGNORE_UNTIL, nowMs + ONE_HOUR_MS).apply()
+        DiagLog.append("Alerts: not charging ignored for 1 hour")
+    }
+
+    /** Stops ringing, dismisses the notification, and ignores "Not charging alert" until this window ends. */
+    fun ignoreNotChargingForToday(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        stopNotChargingRing(context)
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+        val minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val secondOfMinute = cal.get(Calendar.SECOND)
+        val until = NightWindow.ignoreTodayUntilMs(
+            nowMs, minuteOfDay, secondOfMinute,
+            notChargingStartMinutes(context), notChargingEndMinutes(context)
+        )
+        if (until > nowMs) prefs(context).edit().putLong(KEY_NOT_CHARGING_IGNORE_UNTIL, until).apply()
+        DiagLog.append("Alerts: not charging ignored for today")
     }
 
     /** The charge alert's target: 80, 90 or 100 (default 80). */
@@ -318,7 +355,18 @@ object Alerts {
             Intent(app, RideService::class.java).setAction(RideService.ACTION_STOP_NOT_CHARGING_RING),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopIcon = drawable(app, "ic_close").takeIf { it != 0 }?.let { Icon.createWithResource(app, it) }
+        val ignoreHour = PendingIntent.getService(
+            app, ID_NOT_CHARGING + 2,
+            Intent(app, RideService::class.java).setAction(RideService.ACTION_IGNORE_NOT_CHARGING_1H),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val ignoreToday = PendingIntent.getService(
+            app, ID_NOT_CHARGING + 3,
+            Intent(app, RideService::class.java).setAction(RideService.ACTION_IGNORE_NOT_CHARGING_TODAY),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val hourIcon = drawable(app, "ic_timer").takeIf { it != 0 }?.let { Icon.createWithResource(app, it) }
+        val todayIcon = drawable(app, "ic_close").takeIf { it != 0 }?.let { Icon.createWithResource(app, it) }
         return Notification.Builder(app, NOT_CHARGING_CHANNEL)
             .setSmallIcon(drawable(app, "ic_notification").takeIf { it != 0 } ?: android.R.drawable.stat_sys_warning)
             .setContentTitle(message.title)
@@ -330,7 +378,8 @@ object Alerts {
             .setCategory(Notification.CATEGORY_ALARM)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .apply { if (Build.VERSION.SDK_INT >= 31) runCatching { setColor(app.getColor(android.R.color.system_accent1_300)) } }
-            .addAction(Notification.Action.Builder(stopIcon, "Stop ring", stop).build())
+            .addAction(Notification.Action.Builder(hourIcon, "Ignore for 1 hour", ignoreHour).build())
+            .addAction(Notification.Action.Builder(todayIcon, "Ignore for today", ignoreToday).build())
             .build()
     }
 

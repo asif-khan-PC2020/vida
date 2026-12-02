@@ -244,28 +244,45 @@ object NightWindow {
             else -> now >= start || now < end
         }
     }
+
+    /**
+     * Timestamp (ms) when "Ignore for today" expires: the end of the current active window (or
+     * midnight if start == end). Returns 0 when [minuteOfDay] is outside the window.
+     */
+    fun ignoreTodayUntilMs(
+        nowMs: Long,
+        minuteOfDay: Int,
+        secondOfMinute: Int,
+        startMinute: Int,
+        endMinute: Int
+    ): Long {
+        val now = clampMinute(minuteOfDay)
+        val start = clampMinute(startMinute)
+        val end = clampMinute(endMinute)
+        if (!contains(now, start, end)) return 0L
+        val deltaMinutes = when {
+            start == end -> MINUTES_PER_DAY - now
+            start < end -> end - now
+            now >= start -> (MINUTES_PER_DAY - now) + end
+            else -> end - now
+        }
+        val sec = secondOfMinute.coerceIn(0, 59)
+        return nowMs + (deltaMinutes * 60L - sec).coerceAtLeast(1L) * 1_000L
+    }
 }
 
 /**
  * Watches whether the scooter is not charging during the configured night window while battery
- * is at or below [MAX_SOC_PERCENT] (90 %). Pure Kotlin so host tests can verify every transition.
- *  - Charging stops (`session` goes non-null → null) while connected, not riding, in window and
- *    `socPercent <= 90`: fires immediately with the rounded-down battery percent.
- *  - Connected & not riding in window with `session == null` and `socPercent <= 90` for
- *    [IDLE_GRACE_MS] without SOC rising by [ChargeDetector.MIN_RISE]: fires once for that episode.
- *  - Resets when charging resumes, battery exceeds 90 %, the window ends, riding starts, or the
- *    link drops.
+ * is below [MAX_SOC_PERCENT] (90 %). Pure Kotlin so host tests can verify every transition.
+ *  - Fires immediately as soon as the window starts (or charging stops inside the window) while
+ *    connected, not riding, `session == null`, `socPercent < 90`, and not snoozed (`nowMs >= ignoreUntilMs`).
+ *  - Resets when charging starts/resumes, battery reaches 90 %+, the window ends, riding starts,
+ *    or the link drops. Also re-arms once a snooze (`ignoreUntilMs`) expires.
  */
 class NotChargingWatch {
-    private var wasCharging = false
-    private var idleSince: Long? = null
-    private var idleBaseSoc: Double? = null
     private var alertedThisEpisode = false
 
     fun reset() {
-        wasCharging = false
-        idleSince = null
-        idleBaseSoc = null
         alertedThisEpisode = false
     }
 
@@ -275,59 +292,30 @@ class NotChargingWatch {
         session: ChargeSession?,
         socPercent: Double?,
         linkReady: Boolean,
-        riding: Boolean
+        riding: Boolean,
+        ignoreUntilMs: Long = 0L
     ): Int? {
         if (!linkReady || riding || !inWindow || socPercent == null || !socPercent.isFinite()) {
             reset()
             return null
         }
-        if (socPercent > MAX_SOC_PERCENT) {
-            wasCharging = session != null
-            idleSince = null
-            idleBaseSoc = null
+        if (socPercent >= MAX_SOC_PERCENT || session != null) {
             alertedThisEpisode = false
             return null
         }
-        if (session != null) {
-            wasCharging = true
-            idleSince = null
-            idleBaseSoc = null
+        if (nowMs < ignoreUntilMs) {
             alertedThisEpisode = false
-            return null
-        }
-        if (wasCharging) {
-            wasCharging = false
-            idleSince = null
-            idleBaseSoc = null
-            if (!alertedThisEpisode) {
-                alertedThisEpisode = true
-                return floorPercent(socPercent)
-            }
             return null
         }
         if (alertedThisEpisode) return null
-        val start = idleSince
-        val base = idleBaseSoc
-        if (start == null || base == null || socPercent - base >= ChargeDetector.MIN_RISE) {
-            idleSince = nowMs
-            idleBaseSoc = socPercent
-            return null
-        }
-        if (socPercent < base) idleBaseSoc = socPercent
-        if (nowMs - start >= IDLE_GRACE_MS) {
-            alertedThisEpisode = true
-            idleSince = null
-            idleBaseSoc = null
-            return floorPercent(socPercent)
-        }
-        return null
+        alertedThisEpisode = true
+        return floorPercent(socPercent)
     }
 
     private fun floorPercent(value: Double): Int = floor(value).toInt().coerceIn(0, 100)
 
     companion object {
         const val MAX_SOC_PERCENT = 90.0
-        const val IDLE_GRACE_MS = ChargeDetector.STALL_MS
     }
 }
 
@@ -353,11 +341,11 @@ object AlertText {
         return AlertMessage(title, "No rise for $stallMinutes min while connected", title)
     }
 
-    /** "Scooter not charging at 63 %", "Battery at 63 % — check the charger connection". */
+    /** "Scooter not charging at 63 %", "Battery below 90 % (63 %) — check the charger connection". */
     fun notCharging(percent: Int): AlertMessage {
         val p = percent.coerceIn(0, 100)
         val title = "Scooter not charging at $p %"
-        return AlertMessage(title, "Battery at $p % — check the charger connection", title)
+        return AlertMessage(title, "Battery below 90 % ($p %) — check the charger connection", title)
     }
 
     /**

@@ -65,13 +65,27 @@ class RideService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_NOT_CHARGING_RING) {
-            Alerts.stopNotChargingRing(this)
-            if (tracker == null) stopSelf()
-            return START_NOT_STICKY
-        }
-        if (intent?.action == ACTION_STOP) {
-            RideRuntime.stopConnection?.invoke(); stopSelf(); return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP_NOT_CHARGING_RING -> {
+                Alerts.stopNotChargingRing(this)
+                if (tracker == null) stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_IGNORE_NOT_CHARGING_1H -> {
+                Alerts.ignoreNotChargingForOneHour(this)
+                notChargingWatch.reset()
+                if (tracker == null) stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_IGNORE_NOT_CHARGING_TODAY -> {
+                Alerts.ignoreNotChargingForToday(this)
+                notChargingWatch.reset()
+                if (tracker == null) stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP -> {
+                RideRuntime.stopConnection?.invoke(); stopSelf(); return START_NOT_STICKY
+            }
         }
         goForeground()
         if (tracker == null) {
@@ -154,7 +168,8 @@ class RideService : Service() {
             Alerts.notChargingStartMinutes(this),
             Alerts.notChargingEndMinutes(this)
         )
-        if (state.charging != null || !inWindow || state.riding || (state.socPercent != null && state.socPercent > NotChargingWatch.MAX_SOC_PERCENT)) {
+        val ignoreUntil = Alerts.notChargingIgnoreUntil(this)
+        if (state.charging != null || !inWindow || state.riding || now < ignoreUntil || (state.socPercent != null && state.socPercent >= NotChargingWatch.MAX_SOC_PERCENT)) {
             if (Alerts.isRingingNotCharging) Alerts.stopNotChargingRing(this)
         }
         val percent = notChargingWatch.update(
@@ -163,7 +178,8 @@ class RideService : Service() {
             session = state.charging,
             socPercent = state.socPercent,
             linkReady = state.link == LinkPhase.READY,
-            riding = state.riding
+            riding = state.riding,
+            ignoreUntilMs = ignoreUntil
         )
         if (percent != null) Alerts.notCharging(this, percent)
     }
@@ -250,8 +266,10 @@ class RideService : Service() {
         /** Kept as the literal "STOP" that existing callers send. */
         const val ACTION_STOP = "STOP"
         const val ACTION_STOP_NOT_CHARGING_RING = "STOP_NOT_CHARGING_RING"
+        const val ACTION_IGNORE_NOT_CHARGING_1H = "IGNORE_NOT_CHARGING_1H"
+        const val ACTION_IGNORE_NOT_CHARGING_TODAY = "IGNORE_NOT_CHARGING_TODAY"
         private const val ACTION_REFRESH = "REFRESH"
-        private const val NOT_CHARGING_CHECK_MS = 15_000L
+        private const val NOT_CHARGING_CHECK_MS = 5_000L
         private const val ID = 7001
         private const val CHANNEL = "vida_ride"
 
