@@ -7,6 +7,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,12 +17,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import java.util.Calendar
+import java.util.Locale
 import kotlin.math.floor
 
-/** Main-thread handle that lets the ride notification disconnect the scooter. */
+/** Main-thread handles bridging the foreground UI and the background service. */
 object RideRuntime {
     var stopConnection: (() -> Unit)? = null
+    var ensureConnect: (() -> Unit)? = null
+    var releaseBackgroundLink: (() -> Unit)? = null
 }
 
 /**
@@ -43,12 +48,23 @@ class RideService : Service() {
     private val chargeWatch = ChargeWatch()
     private val notChargingWatch = NotChargingWatch()
     private val handler = Handler(Looper.getMainLooper())
+    private var bgAdapter: VehicleAdapter? = null
+    private var bgMac: String? = null
+    private var lastBgConnectAttemptAt = 0L
+    private val bgTimers = object : IqubeTimers {
+        override fun now(): Long = SystemClock.elapsedRealtime()
+        override fun schedule(delayMs: Long, task: () -> Unit): () -> Unit {
+            val r = Runnable(task)
+            handler.postDelayed(r, delayMs)
+            return { handler.removeCallbacks(r) }
+        }
+    }
     /** A "Charging stopped" alert is up: removed when charging resumes (it would no longer be true). */
     private var stoppedPosted = false
     private val onLive: () -> Unit = { updateNotification(); watchCharge() }
     private val notChargingTick = object : Runnable {
         override fun run() {
-            watchNotCharging()
+            tickNotCharging()
             handler.postDelayed(this, NOT_CHARGING_CHECK_MS)
         }
     }
@@ -59,6 +75,7 @@ class RideService : Service() {
         super.onCreate()
         DiagLog.init(this)
         running = true
+        RideRuntime.releaseBackgroundLink = { releaseBgAdapter() }
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "Scooter connection", NotificationManager.IMPORTANCE_LOW))
         Alerts.ensureChannel(this)
@@ -84,7 +101,10 @@ class RideService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                RideRuntime.stopConnection?.invoke(); stopSelf(); return START_NOT_STICKY
+                releaseBgAdapter()
+                RideRuntime.stopConnection?.invoke()
+                stopSelf()
+                return START_NOT_STICKY
             }
         }
         goForeground()
@@ -94,13 +114,29 @@ class RideService : Service() {
             handler.removeCallbacks(notChargingTick)
             handler.post(notChargingTick)
         }
-        return START_NOT_STICKY
+        if (intent?.action == ACTION_HANDOFF_BACKGROUND) {
+            lastBgConnectAttemptAt = 0L
+            tickNotCharging()
+        }
+        updateNotification()
+        return if (Alerts.enabled(this, AlertKind.NOT_CHARGING)) START_STICKY else START_NOT_STICKY
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) { RideRuntime.stopConnection?.invoke(); stopSelf() }
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (Alerts.enabled(this, AlertKind.NOT_CHARGING) && !Demo.active && !Sim.active) {
+            lastBgConnectAttemptAt = 0L
+            tickNotCharging()
+            return
+        }
+        releaseBgAdapter()
+        RideRuntime.stopConnection?.invoke()
+        stopSelf()
+    }
 
     override fun onDestroy() {
         handler.removeCallbacks(notChargingTick)
+        RideRuntime.releaseBackgroundLink = null
+        releaseBgAdapter()
         Alerts.stopNotChargingRing(this)
         RideLive.removeListener(onLive)
         tracker?.stop()
@@ -152,6 +188,122 @@ class RideService : Service() {
             null -> {}
         }
         watchNotCharging()
+    }
+
+    private fun tickNotCharging() {
+        if (!Alerts.enabled(this, AlertKind.NOT_CHARGING) || Demo.active || Sim.active) {
+            notChargingWatch.reset()
+            releaseBgAdapter()
+            if (RideLive.state.link == LinkPhase.IDLE && RideRuntime.stopConnection == null && !Alerts.enabled(this, AlertKind.NOT_CHARGING)) {
+                stopSelf()
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        val cal = Calendar.getInstance().apply { timeInMillis = now }
+        val minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val startMin = Alerts.notChargingStartMinutes(this)
+        val endMin = Alerts.notChargingEndMinutes(this)
+        val inPreOrWindow = NightWindow.isPreWindow(minuteOfDay, startMin, endMin, preMinutes = 5)
+        if (inPreOrWindow) {
+            if (RideLive.state.link == LinkPhase.IDLE && now - lastBgConnectAttemptAt >= BG_RECONNECT_INTERVAL_MS) {
+                lastBgConnectAttemptAt = now
+                val uiConnect = RideRuntime.ensureConnect
+                if (uiConnect != null) uiConnect.invoke() else ensureBgMonitor()
+            }
+        } else if (bgAdapter != null && RideLive.state.charging == null && !RideLive.state.riding) {
+            releaseBgAdapter()
+        }
+        watchNotCharging()
+        updateNotification()
+    }
+
+    private fun ensureBgMonitor() {
+        val scooter = runCatching { Scooters.active(this) }.getOrNull() ?: return
+        if (Sim.isSimAddress(scooter.mac)) return
+        if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return
+        val btAdapter = getSystemService(BluetoothManager::class.java)?.adapter
+        if (btAdapter == null || !btAdapter.isEnabled) return
+        val existing = bgAdapter
+        if (existing != null && bgMac.equals(scooter.mac, ignoreCase = true)) {
+            if (existing.phase == LinkPhase.IDLE && !existing.reconnecting) {
+                existing.connect(scooter.mac, pin = null)
+                RideInputs.link(existing.phase)
+            }
+            return
+        }
+        releaseBgAdapter()
+        val adapter = buildBgAdapter(scooter.brand)
+        bgAdapter = adapter
+        bgMac = scooter.mac
+        adapter.setFeatures(nav = false, music = false, calls = false, messages = false, handlebar = false)
+        adapter.connect(scooter.mac, pin = null)
+        RideInputs.link(adapter.phase)
+    }
+
+    private fun handleBgTelemetry(event: TelemetryEvent) {
+        when (event) {
+            is TelemetryEvent.Battery -> RideInputs.reading(event.reading)
+            is TelemetryEvent.Status -> RideInputs.ignition(event.status.ignitionOn)
+            is TelemetryEvent.RangeKm -> RideInputs.range(event.km)
+            else -> {}
+        }
+    }
+
+    private fun buildBgAdapter(brand: Brand): VehicleAdapter = when (brand) {
+        Brand.HERO_VIDA -> HeroVidaAdapter(this, object : HeroVidaEvents {
+            override fun status(text: String) { DiagLog.append("BG: $text") }
+            override fun log(line: String) { DiagLog.append("BG: $line") }
+            override fun telemetry(event: TelemetryEvent) = handleBgTelemetry(event)
+            override fun connected() {
+                RideInputs.link(LinkPhase.READY)
+                watchNotCharging()
+                updateNotification()
+            }
+            override fun ended(linkLost: Boolean) {
+                if (!linkLost) {
+                    RideInputs.link(LinkPhase.IDLE)
+                    releaseBgAdapter()
+                }
+                updateNotification()
+            }
+        })
+        Brand.TVS_IQUBE -> IqubeAdapter(
+            events = object : VehicleEvents {
+                override fun status(text: String) { DiagLog.append("BG: $text") }
+                override fun log(line: String) { DiagLog.append("BG: $line") }
+                override fun telemetry(event: TelemetryEvent) = handleBgTelemetry(event)
+                override fun connected() {
+                    RideInputs.link(LinkPhase.READY)
+                    watchNotCharging()
+                    updateNotification()
+                }
+                override fun ended(linkLost: Boolean) {
+                    if (!linkLost) {
+                        RideInputs.link(LinkPhase.IDLE)
+                        releaseBgAdapter()
+                    }
+                    updateNotification()
+                }
+            },
+            transportFor = { mac ->
+                runCatching {
+                    getSystemService(BluetoothManager::class.java)?.adapter
+                        ?.takeIf { it.isEnabled }
+                        ?.getRemoteDevice(mac.uppercase(Locale.ROOT))
+                }.getOrNull()?.let { AndroidGattTransport(this, it) }
+            },
+            timers = bgTimers,
+            savedBrand = { mac -> runCatching { Scooters.find(this, mac)?.brand }.getOrNull() }
+        )
+    }
+
+    private fun releaseBgAdapter() {
+        val adapter = bgAdapter ?: return
+        bgAdapter = null
+        bgMac = null
+        runCatching { adapter.disconnect(showStatus = false) }
+        if (RideRuntime.ensureConnect == null) RideInputs.link(LinkPhase.IDLE)
     }
 
     private fun watchNotCharging() {
@@ -247,9 +399,19 @@ class RideService : Service() {
                 ).joinToString(" · "),
                 "ic_battery_charging_full_fill"
             )
-            state.link != LinkPhase.READY -> Content(
-                if (wasReady) "Ruta reconnecting…" else "Ruta connecting…", rides.orEmpty(), "ic_bluetooth_searching"
-            )
+            state.link != LinkPhase.READY -> {
+                if (state.link == LinkPhase.IDLE && Alerts.enabled(this, AlertKind.NOT_CHARGING)) {
+                    val s = Alerts.notChargingStartMinutes(this)
+                    val e = Alerts.notChargingEndMinutes(this)
+                    Content(
+                        "Not charging alert active",
+                        "Window ${Fmt.clock(this, s / 60, s % 60)} – ${Fmt.clock(this, e / 60, e % 60)}",
+                        "ic_schedule"
+                    )
+                } else {
+                    Content(if (wasReady) "Ruta reconnecting…" else "Ruta connecting…", rides.orEmpty(), "ic_bluetooth_searching")
+                }
+            }
             else -> Content(
                 "Ruta connected" + (state.socPercent?.let { " · ${percent(it)} %" } ?: ""),
                 listOfNotNull(state.range?.let { "${number(it.km, 0)} km range" }, rides).joinToString(" · "),
@@ -265,11 +427,13 @@ class RideService : Service() {
     companion object {
         /** Kept as the literal "STOP" that existing callers send. */
         const val ACTION_STOP = "STOP"
+        const val ACTION_HANDOFF_BACKGROUND = "HANDOFF_BACKGROUND"
         const val ACTION_STOP_NOT_CHARGING_RING = "STOP_NOT_CHARGING_RING"
         const val ACTION_IGNORE_NOT_CHARGING_1H = "IGNORE_NOT_CHARGING_1H"
         const val ACTION_IGNORE_NOT_CHARGING_TODAY = "IGNORE_NOT_CHARGING_TODAY"
         private const val ACTION_REFRESH = "REFRESH"
         private const val NOT_CHARGING_CHECK_MS = 5_000L
+        private const val BG_RECONNECT_INTERVAL_MS = 60_000L
         private const val ID = 7001
         private const val CHANNEL = "vida_ride"
 
@@ -283,6 +447,13 @@ class RideService : Service() {
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, RideService::class.java))
+        }
+
+        /** Starts [RideService] for background night monitoring (call while the app is in front). */
+        fun ensureNotCharging(context: Context) {
+            val intent = Intent(context, RideService::class.java).setAction(ACTION_HANDOFF_BACKGROUND)
+            if (running) runCatching { context.startService(intent) }
+            else runCatching { context.startForegroundService(intent) }
         }
 
         /**

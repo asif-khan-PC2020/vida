@@ -1,6 +1,6 @@
 package dev.codesurgen.ruta
 
-import android.app.Activity
+import android.content.Context
 
 /** [VehicleEvents] plus the raw Hero types that screens not yet moved to [VehicleStatus] still read. */
 interface HeroVidaEvents : VehicleEvents {
@@ -16,9 +16,9 @@ interface HeroVidaEvents : VehicleEvents {
  * order, so frames, timings and the UI stay exactly as before. Hero-only members (feeds, tests,
  * probes, unit reset) are reached through [connection] until they move behind the interface.
  */
-class HeroVidaAdapter(private val activity: Activity, private val events: HeroVidaEvents) : VehicleAdapter {
+class HeroVidaAdapter(private val context: Context, private val events: HeroVidaEvents) : VehicleAdapter {
     val connection = ScooterConnection(
-        activity,
+        context,
         status = events::status,
         log = events::log,
         received = { events.telemetry(TelemetryEvent.Battery(it)) },
@@ -68,7 +68,7 @@ class HeroVidaAdapter(private val activity: Activity, private val events: HeroVi
      * is a Hero Vida, as before.
      */
     override fun connect(mac: String, pin: String?) {
-        val brand = Scooters.find(activity, mac)?.brand ?: Brand.HERO_VIDA
+        val brand = Scooters.find(context, mac)?.brand ?: Brand.HERO_VIDA
         if (!adapterDrives(profile, brand)) {
             events.log("Not connecting: ${brand.displayName} is not a Hero Vida")
             events.ended(linkLost = false)

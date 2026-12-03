@@ -256,6 +256,12 @@ private fun nightWindow() {
     check(NightWindow.contains(0, 22 * 60, 22 * 60))
     check(NightWindow.contains(12 * 60, 22 * 60, 22 * 60))
 
+    // Pre-window check (default 5 min before start).
+    check(!NightWindow.isPreWindow(21 * 60 + 54, start, end))
+    check(NightWindow.isPreWindow(21 * 60 + 55, start, end))
+    check(NightWindow.isPreWindow(23 * 60, start, end))
+    check(!NightWindow.isPreWindow(6 * 60, start, end))
+
     // Ignore for today expires at the end of the active window (or midnight for 24h).
     val base = 1_700_000_000_000L
     check(NightWindow.ignoreTodayUntilMs(base, 22 * 60 + 5, 30, start, end) == base + ((115 + 360) * 60L - 30) * 1_000L)
@@ -269,35 +275,55 @@ private fun notChargingWatch() {
     fun session(startMin: Long, endMin: Long, socStart: Double, socEnd: Double) =
         ChargeSession(startMin * 60_000L, endMin * 60_000L, socStart, socEnd)
 
-    // Fires immediately as soon as the window starts while not charging and battery < 90 %.
+    val confirm = NotChargingWatch.CONFIRM_MS
+
+    // Connected & flat for CONFIRM_MS before start time -> fires immediately when window starts.
     run {
         val w = NotChargingWatch()
         check(w.update(0L, false, null, 55.8, true, false) == null)
-        check(w.update(1_000L, true, null, 55.8, true, false) == 55)
+        check(w.update(confirm, false, null, 55.8, true, false) == null)
+        check(w.update(confirm + 1_000L, true, null, 55.8, true, false) == 55)
         // Does not repeat for the same episode.
-        check(w.update(10_000L, true, null, 55.8, true, false) == null)
-        // Resuming charging and stopping again re-arms and fires immediately.
-        check(w.update(20_000L, true, session(1, 5, 55.8, 62.3), 62.3, true, false) == null)
-        check(w.update(30_000L, true, null, 62.3, true, false) == 62)
+        check(w.update(confirm + 10_000L, true, null, 55.8, true, false) == null)
     }
 
-    // Battery >= 90 % never triggers (89.9 triggers, 90.0 does not).
+    // Active charging session stops inside the window -> fires immediately with zero delay.
+    run {
+        val w = NotChargingWatch()
+        check(w.update(0L, true, session(0, 10, 40.0, 62.3), 62.3, true, false) == null)
+        check(w.update(10_000L, true, null, 62.3, true, false) == 62)
+    }
+
+    // Scooter is actively charging (SOC ticking up >= 0.10 % before ChargeDetector confirms) -> never falsely rings.
+    run {
+        val w = NotChargingWatch()
+        check(w.update(0L, true, null, 55.00, true, false) == null)
+        check(w.update(60_000L, true, null, 55.12, true, false) == null)
+        check(w.update(120_000L, true, null, 55.25, true, false) == null)
+        check(w.update(200_000L, true, null, 55.40, true, false) == null)
+        check(w.update(300_000L, true, session(0, 5, 55.00, 55.70), 55.70, true, false) == null)
+    }
+
+    // Battery >= 90 % never triggers (89.9 triggers after confirm, 90.0 does not).
     run {
         val w = NotChargingWatch()
         check(w.update(0L, true, null, 90.0, true, false) == null)
-        check(w.update(10_000L, true, session(0, 10, 70.0, 90.0), 90.0, true, false) == null)
-        check(w.update(20_000L, true, null, 90.0, true, false) == null)
+        check(w.update(confirm + 1_000L, true, null, 90.0, true, false) == null)
+        check(w.update(confirm + 2_000L, true, session(0, 10, 70.0, 90.0), 90.0, true, false) == null)
+        check(w.update(confirm + 3_000L, true, null, 90.0, true, false) == null)
 
         val w89 = NotChargingWatch()
-        check(w89.update(0L, true, null, 89.9, true, false) == 89)
+        check(w89.update(0L, true, null, 89.9, true, false) == null)
+        check(w89.update(confirm, true, null, 89.9, true, false) == 89)
     }
 
-    // Snoozing ("Ignore for 1 hour") suppresses until ignoreUntilMs, then rings again immediately.
+    // Snoozing ("Ignore for 1 hour") suppresses until ignoreUntilMs, then rings again.
     run {
         val w = NotChargingWatch()
-        check(w.update(1_000L, true, null, 50.0, true, false, ignoreUntilMs = 0L) == 50)
-        val oneHourLater = 1_000L + 3_600_000L
-        check(w.update(2_000L, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == null)
+        check(w.update(0L, true, null, 50.0, true, false) == null)
+        check(w.update(confirm, true, null, 50.0, true, false, ignoreUntilMs = 0L) == 50)
+        val oneHourLater = confirm + 3_600_000L
+        check(w.update(confirm + 1_000L, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == null)
         check(w.update(oneHourLater - 1, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == null)
         check(w.update(oneHourLater, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == 50)
     }
@@ -305,13 +331,15 @@ private fun notChargingWatch() {
     // Outside window, link down, riding, or missing SOC -> resets and never fires.
     run {
         val w = NotChargingWatch()
-        check(w.update(0L, true, null, 40.0, true, false) == 40)
-        check(w.update(10_000L, false, null, 40.0, true, false) == null)
-        check(w.update(20_000L, true, null, 40.0, true, false) == 40)
-        check(w.update(30_000L, true, null, 40.0, false, false) == null)
-        check(w.update(40_000L, true, null, 40.0, true, true) == null)
-        check(w.update(50_000L, true, null, null, true, false) == null)
-        check(w.update(60_000L, true, null, 40.0, true, false) == 40)
+        check(w.update(0L, true, null, 40.0, true, false) == null)
+        check(w.update(confirm, true, null, 40.0, true, false) == 40)
+        check(w.update(confirm + 10_000L, false, null, 40.0, true, false) == null)
+        check(w.update(confirm + 20_000L, true, null, 40.0, true, false) == 40)
+        check(w.update(confirm + 30_000L, true, null, 40.0, false, false) == null)
+        check(w.update(confirm + 40_000L, true, null, 40.0, true, true) == null)
+        check(w.update(confirm + 50_000L, true, null, null, true, false) == null)
+        check(w.update(confirm + 60_000L, true, null, 40.0, true, false) == null)
+        check(w.update(confirm * 2 + 60_000L, true, null, 40.0, true, false) == 40)
     }
 }
 

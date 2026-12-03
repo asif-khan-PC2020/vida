@@ -43,6 +43,8 @@ object RideInputs {
 
     fun vehicle(state: VehicleState?) { ignitionOn = state?.ignitionOn }
 
+    fun ignition(on: Boolean?) { ignitionOn = on }
+
     fun reading(reading: Reading) {
         if (reading.pack == 0 && reading.metric == Metric.SOC) soc = ValueAt(reading.time, reading.value)
     }

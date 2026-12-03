@@ -246,6 +246,18 @@ object NightWindow {
     }
 
     /**
+     * True during the active window OR up to [preMinutes] before [startMinute] (so background
+     * monitoring can pre-connect and observe SOC right before the window opens).
+     */
+    fun isPreWindow(minuteOfDay: Int, startMinute: Int, endMinute: Int, preMinutes: Int = 5): Boolean {
+        if (contains(minuteOfDay, startMinute, endMinute)) return true
+        val pre = preMinutes.coerceIn(0, MINUTES_PER_DAY - 1)
+        if (pre == 0) return false
+        val preStart = clampMinute(startMinute - pre)
+        return contains(minuteOfDay, preStart, startMinute)
+    }
+
+    /**
      * Timestamp (ms) when "Ignore for today" expires: the end of the current active window (or
      * midnight if start == end). Returns 0 when [minuteOfDay] is outside the window.
      */
@@ -274,15 +286,24 @@ object NightWindow {
 /**
  * Watches whether the scooter is not charging during the configured night window while battery
  * is below [MAX_SOC_PERCENT] (90 %). Pure Kotlin so host tests can verify every transition.
- *  - Fires immediately as soon as the window starts (or charging stops inside the window) while
- *    connected, not riding, `session == null`, `socPercent < 90`, and not snoozed (`nowMs >= ignoreUntilMs`).
- *  - Resets when charging starts/resumes, battery reaches 90 %+, the window ends, riding starts,
- *    or the link drops. Also re-arms once a snooze (`ignoreUntilMs`) expires.
+ *  - Observes SOC even before the window starts (while connected and not riding) so if the
+ *    scooter has been idle for [CONFIRM_MS] (3 min) when the start time hits, it rings
+ *    immediately at start time without delaying.
+ *  - While a charging session is active (`session != null`) OR SOC rises by [RISING_SOC_DELTA]
+ *    (0.10 %) within [CONFIRM_MS], it treats the scooter as charging (preventing false alerts
+ *    during the 5-min window before [ChargeDetector] confirms a session).
+ *  - If an active charging session stops inside the window below 90 %, it rings immediately.
  */
 class NotChargingWatch {
+    private var wasCharging = false
+    private var observedSince: Long? = null
+    private var minSoc: Double? = null
     private var alertedThisEpisode = false
 
     fun reset() {
+        wasCharging = false
+        observedSince = null
+        minSoc = null
         alertedThisEpisode = false
     }
 
@@ -295,11 +316,40 @@ class NotChargingWatch {
         riding: Boolean,
         ignoreUntilMs: Long = 0L
     ): Int? {
-        if (!linkReady || riding || !inWindow || socPercent == null || !socPercent.isFinite()) {
+        if (!linkReady || riding || socPercent == null || !socPercent.isFinite()) {
             reset()
             return null
         }
-        if (socPercent >= MAX_SOC_PERCENT || session != null) {
+        if (session != null) {
+            wasCharging = true
+            observedSince = null
+            minSoc = null
+            alertedThisEpisode = false
+            return null
+        }
+        if (socPercent >= MAX_SOC_PERCENT) {
+            wasCharging = false
+            observedSince = null
+            minSoc = null
+            alertedThisEpisode = false
+            return null
+        }
+        val prevSessionEnded = wasCharging
+        if (prevSessionEnded) {
+            wasCharging = false
+            observedSince = null
+            minSoc = null
+        } else {
+            val start = observedSince
+            val low = minSoc
+            if (start == null || low == null || socPercent - low >= RISING_SOC_DELTA) {
+                observedSince = nowMs
+                minSoc = socPercent
+            } else if (socPercent < low) {
+                minSoc = socPercent
+            }
+        }
+        if (!inWindow) {
             alertedThisEpisode = false
             return null
         }
@@ -308,6 +358,8 @@ class NotChargingWatch {
             return null
         }
         if (alertedThisEpisode) return null
+        val confirmedNotCharging = prevSessionEnded || (observedSince != null && nowMs - observedSince!! >= CONFIRM_MS)
+        if (!confirmedNotCharging) return null
         alertedThisEpisode = true
         return floorPercent(socPercent)
     }
@@ -316,6 +368,8 @@ class NotChargingWatch {
 
     companion object {
         const val MAX_SOC_PERCENT = 90.0
+        const val RISING_SOC_DELTA = 0.10
+        const val CONFIRM_MS = 180_000L
     }
 }
 

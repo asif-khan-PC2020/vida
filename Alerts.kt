@@ -2,6 +2,7 @@ package dev.codesurgen.ruta
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -63,6 +64,7 @@ object Alerts {
     private const val ID_CHARGE = 7102
     private const val ID_STOPPED = 7103
     private const val ID_NOT_CHARGING = 7104
+    private const val ID_NOT_CHARGING_WAKE = 7105
     private const val RING_DURATION_MS = 60_000L
     const val ONE_HOUR_MS = 3_600_000L
 
@@ -89,6 +91,7 @@ object Alerts {
         prefs(context).edit().putBoolean(key(kind), on).apply()
         if (kind == AlertKind.NOT_CHARGING) {
             clearNotChargingIgnore(context)
+            scheduleNotChargingWake(context)
             if (!on) stopNotChargingRing(context)
         }
         DiagLog.append("Alerts: ${label(kind)} ${if (on) "on" else "off"}")
@@ -102,6 +105,7 @@ object Alerts {
         val clamped = NightWindow.clampMinute(minutes)
         prefs(context).edit().putInt(KEY_NOT_CHARGING_START, clamped).apply()
         clearNotChargingIgnore(context)
+        scheduleNotChargingWake(context)
         DiagLog.append("Alerts: not charging start ${clamped / 60}:${"%02d".format(clamped % 60)}")
     }
 
@@ -113,7 +117,40 @@ object Alerts {
         val clamped = NightWindow.clampMinute(minutes)
         prefs(context).edit().putInt(KEY_NOT_CHARGING_END, clamped).apply()
         clearNotChargingIgnore(context)
+        scheduleNotChargingWake(context)
         DiagLog.append("Alerts: not charging end ${clamped / 60}:${"%02d".format(clamped % 60)}")
+    }
+
+    /** Schedules an inexact Doze-friendly wake alarm 5 min before the start time (no special permission). */
+    fun scheduleNotChargingWake(context: Context) {
+        val app = context.applicationContext
+        val alarm = app.getSystemService(AlarmManager::class.java) ?: return
+        val pi = PendingIntent.getBroadcast(
+            app, ID_NOT_CHARGING_WAKE,
+            Intent(app, NotChargingWakeReceiver::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        if (!enabled(app, AlertKind.NOT_CHARGING)) {
+            runCatching { alarm.cancel(pi) }
+            return
+        }
+        val wakeMin = NightWindow.clampMinute(notChargingStartMinutes(app) - 5)
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, wakeMin / 60)
+            set(Calendar.MINUTE, wakeMin % 60)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+        }
+        runCatching { alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi) }
+    }
+
+    /** Fallback notification if Android blocks background FGS start when Ruta wasn't opened beforehand. */
+    fun notifyMonitorPrompt(context: Context) {
+        val app = context.applicationContext
+        if (!allowed(app, AlertKind.NOT_CHARGING) || access(app) != AlertAccess.ON) return
+        val msg = AlertMessage("Not charging alert ready", "Tap to start background monitoring for your scooter", "Not charging alert ready")
+        post(app, ID_NOT_CHARGING_WAKE, msg)
     }
 
     /** Epoch ms until which "Not charging alert" is ignored (0 = active). */

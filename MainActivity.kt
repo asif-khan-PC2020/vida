@@ -166,6 +166,8 @@ class MainActivity : Activity(), Host {
     private val renderTask = Runnable { renderPosted = false; render() }
     // The ride notification's Disconnect is a rider's disconnect: Bluetooth turning on again must not reconnect.
     private val stopHandle: () -> Unit = { userDisconnected = true; if (::current.isInitialized) current.disconnect() }
+    private val ensureConnectHandle: () -> Unit = { autoConnect("Not charging alert") }
+    private var closingForHandoff = false
     /** The link dropped by itself and is being retried: the reconnect is quiet (no "Scooter connected"). */
     private var linkWasLost = false
     private val bluetoothReceiver = object : BroadcastReceiver() {
@@ -356,6 +358,7 @@ class MainActivity : Activity(), Host {
         if (!Demo.active) ui.launch(io) { runCatching { telemetry.prune(System.currentTimeMillis()) } }
         loadRideData()
         loadLastKnown()
+        RideRuntime.ensureConnect = ensureConnectHandle
         ui.launch { while (isActive) { tick(); delay(1_000) } }
     }
 
@@ -388,6 +391,12 @@ class MainActivity : Activity(), Host {
             intent?.action = Intent.ACTION_MAIN
         }
         refreshScooters()
+        RideRuntime.releaseBackgroundLink?.invoke()
+        if (!Demo.active && !Sim.active && saved.isNotEmpty() && Alerts.enabled(this, AlertKind.NOT_CHARGING)) {
+            RideRuntime.stopConnection = stopHandle
+            RideService.ensureNotCharging(this)
+            Alerts.scheduleNotChargingWake(this)
+        }
         if (autoConnectPending) { autoConnectPending = false; autoConnect("Ruta opened") }
         render()
     }
@@ -496,9 +505,15 @@ class MainActivity : Activity(), Host {
         dismissSheets()
         disposeScreens()
         removeOnboarding()
+        if (RideRuntime.ensureConnect === ensureConnectHandle) RideRuntime.ensureConnect = null
+        val keepNightMonitor = isFinishing && !Demo.active && !Sim.active && active != null &&
+            Alerts.enabled(this, AlertKind.NOT_CHARGING) && RideService.running
+        if (keepNightMonitor) closingForHandoff = true
         iqube?.disconnect(showStatus = false)
         PhoneBridge.stop(iqubeOwner)
         if (::adapter.isInitialized) connection.close()
+        closingForHandoff = false
+        if (keepNightMonitor) RideService.ensureNotCharging(this)
         NavBridge.stop()
         handler.removeCallbacksAndMessages(null)
         ui.cancel()
@@ -1088,6 +1103,7 @@ class MainActivity : Activity(), Host {
         telemetry.useScooter(Scooters.find(this, mac)?.ref ?: ScooterRef(PairingRules.normalizeMac(mac) ?: mac, Brand.HERO_VIDA))
         ui.launch(io) { runCatching { telemetry.newSession(session) } }
         lastError = null
+        RideRuntime.releaseBackgroundLink?.invoke()
         current.connect(mac, pin = null)
         RideInputs.link(current.phase)
         if (current.phase != LinkPhase.IDLE) startRideService()
@@ -1393,7 +1409,7 @@ class MainActivity : Activity(), Host {
     private fun onEnded(linkLost: Boolean) {
         RideInputs.link(LinkPhase.IDLE)
         linkWasLost = linkLost
-        if (linkLost || switchingLink) { scheduleRender(); return }
+        if (linkLost || switchingLink || closingForHandoff) { scheduleRender(); return }
         if (RideRuntime.stopConnection === stopHandle) RideRuntime.stopConnection = null
         // A STOP intent is delivered after the pending start, so RideService always reaches startForeground
         // first; stopService could overtake it and make Android kill the app for a missing startForeground.

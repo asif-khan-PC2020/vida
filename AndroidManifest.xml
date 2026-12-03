@@ -64,6 +64,8 @@
             android:label="@string/ride_service_label"
             android:foregroundServiceType="connectedDevice|location"/>
 
+        <receiver android:name="dev.codesurgen.ruta.NotChargingWakeReceiver" android:exported="false"/>
+
         <!-- Component name is load-bearing: renaming it drops the granted notification access. Its label
              (Settings > Notification access) is "Ruta directions & music". -->
         <service android:name="dev.codesurgen.ruta.MapsNavigationListener" android:label="@string/listener_label"

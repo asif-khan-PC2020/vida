@@ -483,6 +483,10 @@ class MoreScreen(private val host: Host) : Screen {
             // the rider's real setting also in demo mode, so the rider's spot goes then as well (the demo's
             // spot is simulated and stays): a later "on" never brings back a days-old spot.
             if (kind == AlertKind.PARKING && !on) Parking.forget(ctx)
+            if (kind == AlertKind.NOT_CHARGING && !host.demoActive) {
+                if (on) RideService.ensureNotCharging(ctx)
+                else if (RideService.running) RideService.ensureNotCharging(ctx)
+            }
             main.haptic(HapticFeedbackConstants.CLOCK_TICK)
             renderAlerts(force = true)
         }.apply { tooltipText = tip }
