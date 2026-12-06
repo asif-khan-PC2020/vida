@@ -47,6 +47,7 @@ class RideService : Service() {
     private var wasReady = false
     private val chargeWatch = ChargeWatch()
     private val notChargingWatch = NotChargingWatch()
+    private var lastNotChargingLog: String? = null
     private val handler = Handler(Looper.getMainLooper())
     private var bgAdapter: VehicleAdapter? = null
     private var bgMac: String? = null
@@ -99,6 +100,11 @@ class RideService : Service() {
                 notChargingWatch.reset()
                 if (tracker == null) stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_RESET_NOT_CHARGING -> {
+                notChargingWatch.reset()
+                if (tracker == null) stopSelf()
+                return if (Alerts.enabled(this, AlertKind.NOT_CHARGING)) START_STICKY else START_NOT_STICKY
             }
             ACTION_STOP -> {
                 releaseBgAdapter()
@@ -333,6 +339,20 @@ class RideService : Service() {
             riding = state.riding,
             ignoreUntilMs = ignoreUntil
         )
+        val diag = when {
+            !inWindow -> "outside window"
+            now < ignoreUntil -> "ignored"
+            state.link != LinkPhase.READY -> "link ${state.link.name.lowercase(Locale.ROOT)}"
+            state.socPercent == null -> "no SOC yet"
+            state.charging != null -> "charging"
+            state.riding -> "riding"
+            state.socPercent >= NotChargingWatch.MAX_SOC_PERCENT -> "soc >= 90%"
+            else -> "watching flat SOC"
+        }
+        if (diag != lastNotChargingLog) {
+            lastNotChargingLog = diag
+            DiagLog.append("Not charging watch: $diag")
+        }
         if (percent != null) Alerts.notCharging(this, percent)
     }
 
@@ -428,6 +448,7 @@ class RideService : Service() {
         /** Kept as the literal "STOP" that existing callers send. */
         const val ACTION_STOP = "STOP"
         const val ACTION_HANDOFF_BACKGROUND = "HANDOFF_BACKGROUND"
+        const val ACTION_RESET_NOT_CHARGING = "RESET_NOT_CHARGING"
         const val ACTION_STOP_NOT_CHARGING_RING = "STOP_NOT_CHARGING_RING"
         const val ACTION_IGNORE_NOT_CHARGING_1H = "IGNORE_NOT_CHARGING_1H"
         const val ACTION_IGNORE_NOT_CHARGING_TODAY = "IGNORE_NOT_CHARGING_TODAY"

@@ -368,8 +368,8 @@ class NotChargingWatch {
 
     companion object {
         const val MAX_SOC_PERCENT = 90.0
-        const val RISING_SOC_DELTA = 0.10
-        const val CONFIRM_MS = 180_000L
+        const val RISING_SOC_DELTA = 0.05
+        const val CONFIRM_MS = 90_000L
     }
 }
 

@@ -294,13 +294,13 @@ private fun notChargingWatch() {
         check(w.update(10_000L, true, null, 62.3, true, false) == 62)
     }
 
-    // Scooter is actively charging (SOC ticking up >= 0.10 % before ChargeDetector confirms) -> never falsely rings.
+    // Scooter is actively charging (SOC ticking up >= 0.05 % before ChargeDetector confirms) -> never falsely rings.
     run {
         val w = NotChargingWatch()
         check(w.update(0L, true, null, 55.00, true, false) == null)
+        check(w.update(30_000L, true, null, 55.06, true, false) == null)
         check(w.update(60_000L, true, null, 55.12, true, false) == null)
-        check(w.update(120_000L, true, null, 55.25, true, false) == null)
-        check(w.update(200_000L, true, null, 55.40, true, false) == null)
+        check(w.update(100_000L, true, null, 55.20, true, false) == null)
         check(w.update(300_000L, true, session(0, 5, 55.00, 55.70), 55.70, true, false) == null)
     }
 

@@ -230,8 +230,8 @@ object Alerts {
             startRingtone(app)
             if (!Demo.active) inApp?.invoke(message.line)
         }
-        val access = access(app)
-        if (access != AlertAccess.ON) {
+        val canPost = canPostNotCharging(app)
+        if (!canPost) {
             DiagLog.append("Alert (ringing, notifications off): ${message.line}")
             return
         }
@@ -354,31 +354,50 @@ object Alerts {
         })
     }
 
+    private fun canPostNotCharging(app: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= 33 && app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+        val manager = manager(app) ?: return false
+        if (!manager.areNotificationsEnabled()) return false
+        val channel = runCatching { manager.getNotificationChannel(NOT_CHARGING_CHANNEL) }.getOrNull()
+        return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
     private fun startRingtone(app: Context) {
         mainHandler.removeCallbacks(autoStopRing)
         runCatching { activeRingtone?.stop() }
         activeRingtone = null
-        val uri = RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_RINGTONE)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        if (uri == null) { isRingingNotCharging = false; return }
-        val ringtone = runCatching { RingtoneManager.getRingtone(app, uri) }.getOrNull()
-        if (ringtone == null) { isRingingNotCharging = false; return }
-        runCatching {
-            ringtone.audioAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
-            ringtone.isLooping = true
-            ringtone.play()
-            activeRingtone = ringtone
-            isRingingNotCharging = true
-            mainHandler.postDelayed(autoStopRing, RING_DURATION_MS)
-        }.onFailure {
-            isRingingNotCharging = false
-            DiagLog.append("Not charging ringtone failed: ${it.javaClass.simpleName}")
+        val candidates = listOfNotNull(
+            runCatching { RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE) }.getOrNull(),
+            runCatching { RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_RINGTONE) }.getOrNull(),
+            runCatching { RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) }.getOrNull(),
+            runCatching { RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION) }.getOrNull()
+        ).distinct()
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        for (uri in candidates) {
+            val ringtone = runCatching { RingtoneManager.getRingtone(app, uri) }.getOrNull() ?: continue
+            val started = runCatching {
+                ringtone.audioAttributes = attrs
+                runCatching { ringtone.isLooping = true }
+                ringtone.play()
+                true
+            }.getOrElse {
+                DiagLog.append("Not charging ringtone failed (${it.javaClass.simpleName})")
+                false
+            }
+            if (started) {
+                activeRingtone = ringtone
+                isRingingNotCharging = true
+                mainHandler.postDelayed(autoStopRing, RING_DURATION_MS)
+                return
+            }
         }
+        isRingingNotCharging = false
+        DiagLog.append("Not charging ringtone unavailable")
     }
 
     private fun buildNotCharging(app: Context, message: AlertMessage): Notification {
@@ -387,19 +406,19 @@ object Alerts {
             Intent(app, MainActivity::class.java).setAction(ACTION_OPEN_FROM_NOT_CHARGING).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stop = PendingIntent.getService(
+        val stop = PendingIntent.getBroadcast(
             app, ID_NOT_CHARGING + 1,
-            Intent(app, RideService::class.java).setAction(RideService.ACTION_STOP_NOT_CHARGING_RING),
+            Intent(app, NotChargingWakeReceiver::class.java).setAction(NotChargingWakeReceiver.ACTION_STOP_RING),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val ignoreHour = PendingIntent.getService(
+        val ignoreHour = PendingIntent.getBroadcast(
             app, ID_NOT_CHARGING + 2,
-            Intent(app, RideService::class.java).setAction(RideService.ACTION_IGNORE_NOT_CHARGING_1H),
+            Intent(app, NotChargingWakeReceiver::class.java).setAction(NotChargingWakeReceiver.ACTION_IGNORE_1H),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val ignoreToday = PendingIntent.getService(
+        val ignoreToday = PendingIntent.getBroadcast(
             app, ID_NOT_CHARGING + 3,
-            Intent(app, RideService::class.java).setAction(RideService.ACTION_IGNORE_NOT_CHARGING_TODAY),
+            Intent(app, NotChargingWakeReceiver::class.java).setAction(NotChargingWakeReceiver.ACTION_IGNORE_TODAY),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val hourIcon = drawable(app, "ic_timer").takeIf { it != 0 }?.let { Icon.createWithResource(app, it) }

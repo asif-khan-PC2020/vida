@@ -166,7 +166,7 @@ class MainActivity : Activity(), Host {
     private val renderTask = Runnable { renderPosted = false; render() }
     // The ride notification's Disconnect is a rider's disconnect: Bluetooth turning on again must not reconnect.
     private val stopHandle: () -> Unit = { userDisconnected = true; if (::current.isInitialized) current.disconnect() }
-    private val ensureConnectHandle: () -> Unit = { autoConnect("Not charging alert") }
+    private val ensureConnectHandle: () -> Unit = { connectForNightAlert() }
     private var closingForHandoff = false
     /** The link dropped by itself and is being retried: the reconnect is quiet (no "Scooter connected"). */
     private var linkWasLost = false
@@ -506,7 +506,7 @@ class MainActivity : Activity(), Host {
         disposeScreens()
         removeOnboarding()
         if (RideRuntime.ensureConnect === ensureConnectHandle) RideRuntime.ensureConnect = null
-        val keepNightMonitor = isFinishing && !Demo.active && !Sim.active && active != null &&
+        val keepNightMonitor = !Demo.active && !Sim.active && active != null &&
             Alerts.enabled(this, AlertKind.NOT_CHARGING) && RideService.running
         if (keepNightMonitor) closingForHandoff = true
         iqube?.disconnect(showStatus = false)
@@ -1277,6 +1277,18 @@ class MainActivity : Activity(), Host {
         if (current.phase == LinkPhase.IDLE) autoAttempt = false
     }
 
+    /** Connects when Not charging alert needs live telemetry, even if Auto-connect is turned off. */
+    private fun connectForNightAlert() {
+        val scooter = active ?: return
+        if (userDisconnected || onboarding != null || Demo.active || Sim.active) return
+        if (current.phase != LinkPhase.IDLE || current.reconnecting || !hasBluetoothAccess() || !bluetoothOn()) return
+        if (!BrandRegistry.of(scooter.brand).mayAutoConnect(bonded = { isBonded(scooter.mac) }, hasPin = scooter.hasPin)) return
+        appendLog("Connecting automatically: Not charging alert")
+        autoAttempt = true
+        startConnection(scooter.mac)
+        if (current.phase == LinkPhase.IDLE) autoAttempt = false
+    }
+
     /**
      * Starts the ride service while the app is still in front: Android 12+ refuses a foreground-service
      * start from the background, and connecting can take up to 35 s, by which time the user may be in Maps.
@@ -1410,6 +1422,10 @@ class MainActivity : Activity(), Host {
         RideInputs.link(LinkPhase.IDLE)
         linkWasLost = linkLost
         if (linkLost || switchingLink || closingForHandoff) { scheduleRender(); return }
+        if (!Demo.active && !Sim.active && active != null && Alerts.enabled(this, AlertKind.NOT_CHARGING) && RideService.running) {
+            scheduleRender()
+            return
+        }
         if (RideRuntime.stopConnection === stopHandle) RideRuntime.stopConnection = null
         // A STOP intent is delivered after the pending start, so RideService always reaches startForeground
         // first; stopService could overtake it and make Android kill the app for a missing startForeground.
