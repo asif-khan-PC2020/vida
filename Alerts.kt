@@ -66,7 +66,7 @@ object Alerts {
     private const val ID_NOT_CHARGING = 7104
     private const val ID_NOT_CHARGING_WAKE = 7105
     private const val RING_DURATION_MS = 60_000L
-    const val ONE_HOUR_MS = 3_600_000L
+    const val THIRTY_MINUTES_MS = 1_800_000L
 
     /**
      * In-app echo of every alert (one short line). MainActivity sets it and shows a snackbar while
@@ -161,11 +161,11 @@ object Alerts {
         prefs(context).edit().remove(KEY_NOT_CHARGING_IGNORE_UNTIL).apply()
     }
 
-    /** Stops ringing, dismisses the notification, and ignores "Not charging alert" for 1 hour. */
-    fun ignoreNotChargingForOneHour(context: Context, nowMs: Long = System.currentTimeMillis()) {
+    /** Stops ringing, dismisses the notification, and snoozes "Not charging alert" for 30 minutes. */
+    fun ignoreNotChargingFor30Min(context: Context, nowMs: Long = System.currentTimeMillis()) {
         stopNotChargingRing(context)
-        prefs(context).edit().putLong(KEY_NOT_CHARGING_IGNORE_UNTIL, nowMs + ONE_HOUR_MS).apply()
-        DiagLog.append("Alerts: not charging ignored for 1 hour")
+        prefs(context).edit().putLong(KEY_NOT_CHARGING_IGNORE_UNTIL, nowMs + THIRTY_MINUTES_MS).apply()
+        DiagLog.append("Alerts: not charging snoozed for 30 min")
     }
 
     /** Stops ringing, dismisses the notification, and ignores "Not charging alert" until this window ends. */
@@ -411,17 +411,18 @@ object Alerts {
             Intent(app, NotChargingWakeReceiver::class.java).setAction(NotChargingWakeReceiver.ACTION_STOP_RING),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val ignoreHour = PendingIntent.getBroadcast(
+        val after30Min = PendingIntent.getBroadcast(
             app, ID_NOT_CHARGING + 2,
-            Intent(app, NotChargingWakeReceiver::class.java).setAction(NotChargingWakeReceiver.ACTION_IGNORE_1H),
+            Intent(app, NotChargingWakeReceiver::class.java).setAction(NotChargingWakeReceiver.ACTION_IGNORE_30M),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val ignoreToday = PendingIntent.getBroadcast(
+        val notToday = PendingIntent.getBroadcast(
             app, ID_NOT_CHARGING + 3,
             Intent(app, NotChargingWakeReceiver::class.java).setAction(NotChargingWakeReceiver.ACTION_IGNORE_TODAY),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val hourIcon = drawable(app, "ic_timer").takeIf { it != 0 }?.let { Icon.createWithResource(app, it) }
+        val okIcon = drawable(app, "ic_check").takeIf { it != 0 }?.let { Icon.createWithResource(app, it) }
+        val timerIcon = drawable(app, "ic_timer").takeIf { it != 0 }?.let { Icon.createWithResource(app, it) }
         val todayIcon = drawable(app, "ic_close").takeIf { it != 0 }?.let { Icon.createWithResource(app, it) }
         return Notification.Builder(app, NOT_CHARGING_CHANNEL)
             .setSmallIcon(drawable(app, "ic_notification").takeIf { it != 0 } ?: android.R.drawable.stat_sys_warning)
@@ -434,8 +435,9 @@ object Alerts {
             .setCategory(Notification.CATEGORY_ALARM)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .apply { if (Build.VERSION.SDK_INT >= 31) runCatching { setColor(app.getColor(android.R.color.system_accent1_300)) } }
-            .addAction(Notification.Action.Builder(hourIcon, "Ignore for 1 hour", ignoreHour).build())
-            .addAction(Notification.Action.Builder(todayIcon, "Ignore for today", ignoreToday).build())
+            .addAction(Notification.Action.Builder(okIcon, "OK", stop).build())
+            .addAction(Notification.Action.Builder(timerIcon, "After 30 min", after30Min).build())
+            .addAction(Notification.Action.Builder(todayIcon, "Not today", notToday).build())
             .build()
     }
 

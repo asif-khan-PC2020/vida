@@ -89,8 +89,8 @@ class RideService : Service() {
                 if (tracker == null) stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_IGNORE_NOT_CHARGING_1H -> {
-                Alerts.ignoreNotChargingForOneHour(this)
+            ACTION_IGNORE_NOT_CHARGING_30M -> {
+                Alerts.ignoreNotChargingFor30Min(this)
                 notChargingWatch.reset()
                 if (tracker == null) stopSelf()
                 return START_NOT_STICKY
@@ -450,7 +450,7 @@ class RideService : Service() {
         const val ACTION_HANDOFF_BACKGROUND = "HANDOFF_BACKGROUND"
         const val ACTION_RESET_NOT_CHARGING = "RESET_NOT_CHARGING"
         const val ACTION_STOP_NOT_CHARGING_RING = "STOP_NOT_CHARGING_RING"
-        const val ACTION_IGNORE_NOT_CHARGING_1H = "IGNORE_NOT_CHARGING_1H"
+        const val ACTION_IGNORE_NOT_CHARGING_30M = "IGNORE_NOT_CHARGING_30M"
         const val ACTION_IGNORE_NOT_CHARGING_TODAY = "IGNORE_NOT_CHARGING_TODAY"
         private const val ACTION_REFRESH = "REFRESH"
         private const val NOT_CHARGING_CHECK_MS = 5_000L

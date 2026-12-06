@@ -317,15 +317,15 @@ private fun notChargingWatch() {
         check(w89.update(confirm, true, null, 89.9, true, false) == 89)
     }
 
-    // Snoozing ("Ignore for 1 hour") suppresses until ignoreUntilMs, then rings again.
+    // Snoozing ("After 30 min") suppresses until ignoreUntilMs, then rings again.
     run {
         val w = NotChargingWatch()
         check(w.update(0L, true, null, 50.0, true, false) == null)
         check(w.update(confirm, true, null, 50.0, true, false, ignoreUntilMs = 0L) == 50)
-        val oneHourLater = confirm + 3_600_000L
-        check(w.update(confirm + 1_000L, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == null)
-        check(w.update(oneHourLater - 1, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == null)
-        check(w.update(oneHourLater, true, null, 50.0, true, false, ignoreUntilMs = oneHourLater) == 50)
+        val thirtyMinLater = confirm + 1_800_000L
+        check(w.update(confirm + 1_000L, true, null, 50.0, true, false, ignoreUntilMs = thirtyMinLater) == null)
+        check(w.update(thirtyMinLater - 1, true, null, 50.0, true, false, ignoreUntilMs = thirtyMinLater) == null)
+        check(w.update(thirtyMinLater, true, null, 50.0, true, false, ignoreUntilMs = thirtyMinLater) == 50)
     }
 
     // Outside window, link down, riding, or missing SOC -> resets and never fires.
